@@ -3,7 +3,7 @@
 只读采集本机硬件，生成一张可直接发给买家的验机报告(HTML)。
 不写注册表、不删文件、不改系统设置 —— 跑完即走。
 """
-import os, sys, json, re, subprocess, tempfile, ctypes, platform, datetime, hashlib
+import os, sys, json, re, subprocess, tempfile, ctypes, platform, datetime, hashlib, base64
 try:
     import smart as smartmod
 except Exception:
@@ -11,7 +11,7 @@ except Exception:
 
 APP_NAME = "验机报告"
 RELEASE = True          # 上架版：剔除调试字段
-BUILD = "JL-RPT-20261205I"
+BUILD = "JL-RPT-20261205J"
 
 # 标称速度白名单：只收能查到厂商官网公开规格的型号，查不到就不显示
 SPEC_DB = {
@@ -61,13 +61,21 @@ def ps(script):
         return ""
 
 def ps_json(script):
-    t = ps(script)
+    """让 PowerShell 先把 JSON 转成 UTF-8 的 Base64 再输出。
+       直接读 stdout 会被控制台代码页坑：英文系统/繁体系统下中文变乱码，
+       json.loads 一失败，整块硬件信息就全变成「?」或「不支持」。"""
+    t = ps("$__j = (" + script + "); "
+           "if ($null -ne $__j) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($__j)) }")
     if not t:
         return None
     try:
-        return json.loads(t)
+        raw = base64.b64decode(t.strip()).decode("utf-8")
+        return json.loads(raw)
     except Exception:
-        return None
+        try:
+            return json.loads(t)
+        except Exception:
+            return None
 
 def get_battery():
     """电池设计容量 / 满充容量 / 循环次数"""
@@ -669,7 +677,7 @@ def main():
     out = os.path.join(outdir, "验机报告_%s.html" % stamp)
 
     html = build_report_html(d, items)
-    with open(out, "w", encoding="utf-8") as f:
+    with open(out, "w", encoding="utf-8-sig") as f:   # 带 BOM：记事本、旧浏览器都能认出 UTF-8
         f.write(html)
 
     h = hashlib.sha256(payload_bytes(d)).hexdigest()
