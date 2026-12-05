@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.exe
+debug.log
+验机报告_*.html
