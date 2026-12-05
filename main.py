@@ -3,7 +3,11 @@
 只读采集本机硬件，生成一张可直接发给买家的验机报告(HTML)。
 不写注册表、不删文件、不改系统设置 —— 跑完即走。
 """
-import os, sys, json, re, subprocess, tempfile, ctypes, platform, datetime, hashlib, base64
+import os, sys, json, re, subprocess, tempfile, ctypes, platform, datetime, hashlib, base64, shutil
+try:
+    import winreg
+except Exception:
+    winreg = None
 try:
     import smart as smartmod
 except Exception:
@@ -11,7 +15,7 @@ except Exception:
 
 APP_NAME = "验机报告"
 RELEASE = True          # 上架版：剔除调试字段
-BUILD = "JL-RPT-20261205J"
+BUILD = "JL-RPT-20261205N"
 
 # 标称速度白名单：只收能查到厂商官网公开规格的型号，查不到就不显示
 SPEC_DB = {
@@ -48,34 +52,79 @@ def payload_bytes(data):
 BRAND = "鲸澜工作室"
 
 # ---------- 采集 ----------
+DIAG = []
+_PS_EXE = [None]
+_PS_DEAD = [False]
+
+def find_powershell():
+    """不靠 PATH：优先去 System32 找绝对路径（精简系统常把 PATH 删掉）。"""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    for p in (os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+              os.path.join(root, "Sysnative", "WindowsPowerShell", "v1.0", "powershell.exe")):
+        if os.path.isfile(p):
+            return p
+    for name in ("powershell.exe", "pwsh.exe"):
+        w = shutil.which(name)
+        if w:
+            return w
+    return None
+
 def ps(script):
-    """跑一段 PowerShell，返回纯文本"""
+    """跑一段 PowerShell，返回纯文本；失败原因记进 DIAG，供诊断日志用"""
+    if _PS_DEAD[0]:
+        return ""
+    if _PS_EXE[0] is None:
+        p = find_powershell()
+        if not p:
+            _PS_DEAD[0] = True
+            DIAG.append("找不到 powershell.exe（PATH 和 System32 都没有），改用注册表兜底")
+            return ""
+        _PS_EXE[0] = p
+        DIAG.append("PowerShell 路径: %s" % p)
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            [_PS_EXE[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script],
             capture_output=True, timeout=25,
             creationflags=0x08000000)
-        return (r.stdout or b"").decode("utf-8", "ignore").strip()
-    except Exception:
+        out = (r.stdout or b"").decode("utf-8", "ignore").strip()
+        if r.returncode != 0:
+            err = (r.stderr or b"").decode("utf-8", "ignore").strip()
+            DIAG.append("ps rc=%s | %s | %s" % (r.returncode, script[:70], err[:200]))
+        return out
+    except Exception as e:
+        DIAG.append("ps 异常 %s | %s" % (e, script[:70]))
         return ""
 
+_PS_SEQ = [0]
+
 def ps_json(script):
-    """让 PowerShell 先把 JSON 转成 UTF-8 的 Base64 再输出。
-       直接读 stdout 会被控制台代码页坑：英文系统/繁体系统下中文变乱码，
-       json.loads 一失败，整块硬件信息就全变成「?」或「不支持」。"""
+    """读 PowerShell 的 JSON，三层兜底：
+       ① 输出 Base64（最快，绕开控制台代码页）
+       ② 写临时文件再读（绕开受限语言模式下被禁的 .NET 静态方法）
+       ③ 都失败返回 None，交给注册表/Win32 兜底"""
     t = ps("$__j = (" + script + "); "
            "if ($null -ne $__j) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($__j)) }")
-    if not t:
-        return None
+    if t:
+        try:
+            return json.loads(base64.b64decode(t.strip()).decode("utf-8"))
+        except Exception:
+            try:
+                return json.loads(t)
+            except Exception:
+                pass
+    _PS_SEQ[0] += 1
+    tmp = os.path.join(tempfile.gettempdir(), "_jl_ps_%d_%d.json" % (os.getpid(), _PS_SEQ[0]))
+    if os.path.exists(tmp):
+        try: os.remove(tmp)
+        except Exception: pass
+    ps("$__o = (" + script + "); if ($null -ne $__o) { $__o | ConvertTo-Json -Depth 3 | Out-File -FilePath '%s' -Encoding utf8 }" % tmp)
     try:
-        raw = base64.b64decode(t.strip()).decode("utf-8")
+        raw = open(tmp, "r", encoding="utf-8-sig", errors="ignore").read()
+        os.remove(tmp)
         return json.loads(raw)
     except Exception:
-        try:
-            return json.loads(t)
-        except Exception:
-            return None
+        return None
 
 def get_battery():
     """电池设计容量 / 满充容量 / 循环次数"""
@@ -141,9 +190,14 @@ def gather():
         _dk["_serial_ok"] = bool(_sn and (set(_sn.upper()) - set("0F ")))
         _dk.pop("SerialNumber", None)   # 完整序列号不落地，只留脱敏形式 + 参与指纹
     d["uuid"] = _uuid[:8].upper()   # 只留前 8 位供现场核对；完整 UUID 采集完即弃，不落地
-    d["fingerprint"] = "%s-%s · %s" % (_uuid[:4].upper(), _uuid[4:8].upper(), _fp[:16].upper())
+    if _uuid:
+        d["fingerprint"] = "%s-%s · %s" % (_uuid[:4].upper(), _uuid[4:8].upper(), _fp[:16].upper())
+    else:
+        d["fingerprint"] = "未获取"
     d["fingerprint_full"] = _fp
     d["fp_source"] = _fp_source
+    if not _uuid:
+        d["fp_source"] = "读取失败：WMI 和注册表都拿不到主板 UUID"
     d["report_id"] = _fp[:8].upper()
     # 系统安装时间：注册表为主，CIM 交叉验证
     _reg = ps("(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -ErrorAction SilentlyContinue).InstallDate")
@@ -183,7 +237,125 @@ def gather():
         d["uptime_min"] = int(float(up)) if up else 0
     except Exception:
         d["uptime_min"] = 0
+    fallback_fill(d)          # PowerShell/WMI 挂了就靠注册表和 Win32 API 补
     return d
+
+# ---------- 兜底采集：PowerShell / WMI 不可用时，用注册表和 Win32 API 补 ----------
+def _reg(path, name):
+    if not winreg:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+            v, _ = winreg.QueryValueEx(k, name)
+            return v
+    except Exception:
+        return None
+
+class _SYSTEM_INFO(ctypes.Structure):
+    _fields_ = [("wProcessorArchitecture", ctypes.c_ushort),
+                ("wReserved", ctypes.c_ushort),
+                ("dwPageSize", ctypes.c_ulong),
+                ("lpMinimumApplicationAddress", ctypes.c_void_p),
+                ("lpMaximumApplicationAddress", ctypes.c_void_p),
+                ("dwActiveProcessorMask", ctypes.c_void_p),
+                ("dwNumberOfProcessors", ctypes.c_ulong),
+                ("dwProcessorType", ctypes.c_ulong),
+                ("dwAllocationGranularity", ctypes.c_ulong),
+                ("wProcessorLevel", ctypes.c_ushort),
+                ("wProcessorRevision", ctypes.c_ushort)]
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+class _DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_ulong),
+                ("DeviceName", ctypes.c_wchar * 32),
+                ("DeviceString", ctypes.c_wchar * 128),
+                ("StateFlags", ctypes.c_ulong),
+                ("DeviceID", ctypes.c_wchar * 128),
+                ("DeviceKey", ctypes.c_wchar * 128)]
+
+def fallback_fill(d):
+    """只补缺失项，拿到的原样保留。补上的会标 _fallback，报告里注明来源。"""
+    if not d.get("cpu"):
+        name = _reg(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
+        threads = 0
+        try:
+            si = _SYSTEM_INFO()
+            ctypes.windll.kernel32.GetSystemInfo(ctypes.byref(si))
+            threads = int(si.dwNumberOfProcessors or 0)
+        except Exception:
+            pass
+        if name:
+            d["cpu"] = {"Name": str(name).strip(), "NumberOfCores": 0,
+                        "NumberOfLogicalProcessors": threads, "_fallback": True}
+
+    if not d.get("mem"):
+        total = 0
+        try:
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                total = int(ms.ullTotalPhys)
+        except Exception:
+            pass
+        if total:
+            d["mem"] = [{"Manufacturer": "", "PartNumber": "", "Speed": 0,
+                         "Capacity": total, "_fallback": True}]
+
+    if not d.get("gpu"):
+        gpus = []
+        try:
+            i = 0
+            while True:
+                dd = _DISPLAY_DEVICEW()
+                dd.cb = ctypes.sizeof(dd)
+                if not ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+                    break
+                i += 1
+                if (dd.StateFlags & 0x1) and dd.DeviceString:
+                    gpus.append({"Name": str(dd.DeviceString).strip(), "AdapterRAM": None,
+                                 "_fallback": True})
+        except Exception:
+            pass
+        if gpus:
+            d["gpu"] = gpus
+
+    if not d.get("os"):
+        _pn = _reg(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName")
+        if _pn:
+            d["os"] = {"Caption": str(_pn)}
+
+    if not d.get("disk"):
+        _names = []
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SYSTEM\CurrentControlSet\Services\disk\Enum") as _k:
+                _i = 0
+                while True:
+                    try:
+                        _, _val, _ = winreg.EnumValue(_k, _i)
+                    except OSError:
+                        break          # 枚举结束是正常结束，别把已收集的清掉
+                    _i += 1
+                    if isinstance(_val, str):
+                        _m = re.search(r"Prod_([^&\\]+)", _val)
+                        if _m:
+                            _names.append(_m.group(1).replace("_", " ").strip())
+        except Exception:
+            pass
+        if _names:
+            d["disk"] = [{"FriendlyName": n, "Size": 0, "BusType": "",
+                          "HealthStatus": "", "SerialMasked": "", "_fallback": True}
+                         for n in dict.fromkeys(_names)]
+
+    d["_fallback_used"] = any(
+        isinstance(x, dict) and x.get("_fallback")
+        for x in [d.get("cpu")] + list(d.get("mem") or []) + list(d.get("gpu") or []))
 
 # ---------- 轻量校验 ----------
 BUS = {0: "未知", 1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "1394", 5: "SSA", 6: "FC",
@@ -316,8 +488,9 @@ def grade(d, smart_data=None, new_machine=False):
         bus = bus_name(dk.get("BusType", ""))
         sm = smart_data.get(nm)
 
-        head = "%s · %d GB · %s · 状态 %s" % (
-            nm, gig, bus,
+        _size_txt = ("%d GB" % gig) if dk.get("Size") else "容量未获取"
+        head = "%s · %s · %s · 状态 %s" % (
+            nm, _size_txt, bus or "未知",
             str(dk.get("HealthStatus")) if dk.get("HealthStatus") else "未获取")
         _mask = dk.get("SerialMasked") or ""
         if _mask:
@@ -325,14 +498,23 @@ def grade(d, smart_data=None, new_machine=False):
         items.append(("硬盘 %d" % (i + 1), head, ""))
 
     cpu = d.get("cpu") or {}
-    items.append(("处理器", "%s · %d 核 %d 线程" % (
-        str(cpu.get("Name", "?")).strip(),
-        cpu.get("NumberOfCores") or 0,
-        cpu.get("NumberOfLogicalProcessors") or 0), ""))
+    _cpu_name = str(cpu.get("Name") or "").strip() or "未获取"
+    _nc = cpu.get("NumberOfCores") or 0
+    _nt = cpu.get("NumberOfLogicalProcessors") or 0
+    if _nc:
+        _cpu_txt = "%s · %d 核 %d 线程" % (_cpu_name, _nc, _nt)
+    elif _nt:
+        _cpu_txt = "%s · %d 线程" % (_cpu_name, _nt)
+    else:
+        _cpu_txt = _cpu_name
+    items.append(("处理器", _cpu_txt, ""))
 
     mem = d.get("mem") or []
     if isinstance(mem, dict): mem = [mem]
-    if mem:
+    if mem and mem[0].get("_fallback"):
+        _total_gb = int(sum((x.get("Capacity") or 0) for x in mem) / (1024 ** 3))
+        items.append(("内存", "合计 %d GB（WMI 不可用，条数未知）" % _total_gb, ""))
+    elif mem:
         caps = [round((x.get("Capacity") or 0) / (1024 ** 3)) for x in mem]
         total = sum(caps)
         uniq = sorted(set(caps))
@@ -612,8 +794,11 @@ def main():
     items = grade(d, d.get("smart"), "--new" in sys.argv)
     _osi = d.get("os") or {}
     _brd = d.get("board") or {}
-    d["os_caption"] = str(_osi.get("Caption", "")).strip()
-    d["board"] = str(_brd.get("Product", "") or "")
+    d["os_caption"] = str(_osi.get("Caption", "")).strip() or platform.platform()
+    _board = str(_brd.get("Product", "") or "")
+    if not _board:
+        _board = str(_reg(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct") or "")
+    d["board"] = _board
 
     if "--demo" in sys.argv:
         # 演示模式：抹掉能认出是谁家机器的信息，只留卖点数据
@@ -651,7 +836,8 @@ def main():
             old["file"] = os.path.basename(verify_path)
     else:
         old = find_prev_report(outdir)
-    if old:
+    if old and old.get("fingerprint") not in ("", "未获取") \
+            and d.get("fingerprint") not in ("", "未获取"):
         same = (old["fingerprint"] == d.get("fingerprint"))
         d["verify"] = {
             "ok": same,
@@ -681,6 +867,23 @@ def main():
         f.write(html)
 
     h = hashlib.sha256(payload_bytes(d)).hexdigest()
+
+    try:
+        with open(os.path.join(outdir, "诊断日志.txt"), "w", encoding="utf-8") as _f:
+            _f.write("时间: %s\n" % d.get("time"))
+            _f.write("系统: %s\n" % d.get("os_caption"))
+            _f.write("兜底采集: %s\n" % ("是" if d.get("_fallback_used") else "否"))
+            _f.write("字段状态: ")
+            for _k in ("cpu", "mem", "gpu", "board", "disk", "battery", "os"):
+                _f.write("%s=%s " % (_k, "有" if d.get(_k) else "空"))
+            _f.write("\n\nPowerShell 诊断:\n")
+            if DIAG:
+                for _x in DIAG[:30]:
+                    _f.write("  " + _x + "\n")
+            else:
+                _f.write("  （无失败记录）\n")
+    except Exception:
+        pass
 
     try:
         with open(os.path.join(outdir, "debug.log"), "w", encoding="utf-8") as _f:
